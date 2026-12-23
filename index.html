@@ -1,1 +1,468 @@
 
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Nhật trình xe nâng</title>
+  <script src="https://unpkg.com/html5-qrcode"></script>
+
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 16px;
+      background: #f3f5f7;
+      color: #202124;
+      font-family: Arial, sans-serif;
+    }
+    .wrap { max-width: 620px; margin: 0 auto; }
+    .card {
+      background: #fff;
+      border-radius: 14px;
+      padding: 18px;
+      margin: 12px 0;
+      box-shadow: 0 2px 10px rgba(0,0,0,.06);
+    }
+    h1 { font-size: 22px; margin: 4px 0 8px; }
+    .sub { color: #5f6368; line-height: 1.45; margin: 0 0 14px; }
+    label { display: block; font-weight: 600; margin: 15px 0 7px; }
+    input, select, textarea {
+      width: 100%;
+      padding: 12px;
+      border: 1px solid #dadce0;
+      border-radius: 8px;
+      font-size: 16px;
+      background: #fff;
+    }
+    textarea { min-height: 76px; resize: vertical; }
+    button {
+      width: 100%;
+      border: 0;
+      border-radius: 9px;
+      padding: 14px;
+      margin-top: 10px;
+      font-size: 16px;
+      font-weight: 700;
+      cursor: pointer;
+      background: #1967d2;
+      color: #fff;
+    }
+    button.secondary { background: #5f6368; }
+    button:disabled { opacity: .55; cursor: not-allowed; }
+    #reader { display: none; margin-top: 12px; }
+    #status {
+      margin-top: 12px;
+      padding: 12px;
+      border-radius: 8px;
+      background: #f1f3f4;
+      line-height: 1.45;
+      overflow-wrap: anywhere;
+    }
+    .small { font-size: 12px; color: #666; line-height: 1.45; }
+  </style>
+</head>
+
+<body>
+<div class="wrap">
+
+  <section class="card">
+    <h1>Mẫu quản lý nhật trình xe nâng</h1>
+
+    <p class="sub">
+      Quét mã QR xe nâng để tự điền xe vận hành,
+      ngày làm việc và giờ bắt đầu.
+      Sau đó hoàn thành các nội dung còn lại.
+    </p>
+
+    <button type="button" id="scanBtn" onclick="startScan()">
+      ▦ Quét mã QR xe nâng
+    </button>
+
+    <button type="button" class="secondary"
+      id="stopBtn" onclick="stopScan()" style="display:none">
+      Dừng camera
+    </button>
+
+    <div id="reader"></div>
+
+    <div id="status" role="status">
+      Đang tải biểu mẫu...
+    </div>
+  </section>
+
+  <form id="entryForm" class="card"
+    style="display:none" onsubmit="sendForm(event)">
+
+    <div id="fields"></div>
+
+    <button type="submit" id="submitBtn">
+      Gửi nhật trình
+    </button>
+  </form>
+
+  <p class="small">
+    Dữ liệu được lưu trực tiếp vào Google Sheets đã cấu hình.
+  </p>
+
+</div>
+
+<script>
+  // Địa chỉ Web App Google Apps Script
+  const API_URL =
+    'https://script.google.com/macros/s/AKfycbycV8-7VKMPvglV4p7wHzwUmXC5SfqPUG9S7FFKSXJXktJvPCIo0K4jA2mR7M9tnxJJeQ/exec';
+
+  let appConfig = null;
+  let qrScanner = null;
+  let scanBusy = false;
+
+  const fieldElements = {};
+
+  function showStatus(message, isError = false) {
+    const el = document.getElementById('status');
+    el.textContent = message;
+    el.style.background = isError ? '#fce8e6' : '#e8f0fe';
+    el.style.color = isError ? '#b3261e' : '#174ea6';
+  }
+
+  // Gọi Apps Script bằng JSONP
+  function callAPI(action, params = {}) {
+    return new Promise((resolve, reject) => {
+      const callbackName =
+        'apiCallback_' + Date.now() + '_' +
+        Math.floor(Math.random() * 100000);
+
+      const script = document.createElement('script');
+
+      const query = new URLSearchParams({
+        action: action,
+        callback: callbackName,
+        ...params
+      });
+
+      const cleanup = () => {
+        delete window[callbackName];
+        script.remove();
+      };
+
+      const timeout = setTimeout(() => {
+        cleanup();
+        reject(new Error(
+          'Kết nối quá thời gian. Hãy kiểm tra mạng và quyền truy cập Apps Script.'
+        ));
+      }, 30000);
+
+      window[callbackName] = (result) => {
+        clearTimeout(timeout);
+        cleanup();
+        resolve(result);
+      };
+
+      script.onerror = () => {
+        clearTimeout(timeout);
+        cleanup();
+        reject(new Error(
+          'Không kết nối được Google Apps Script. Hãy kiểm tra đường dẫn Web App.'
+        ));
+      };
+
+      script.src = API_URL + '?' + query.toString();
+      document.body.appendChild(script);
+    });
+  }
+
+  async function loadForm() {
+    try {
+      const config = await callAPI('config');
+
+      if (!config || !config.fields) {
+        throw new Error(config.message || 'Không lấy được cấu trúc biểu mẫu.');
+      }
+
+      appConfig = config;
+      renderFields(config);
+
+      showStatus(
+        'Sẵn sàng. Nhấn “Quét mã QR xe nâng” để bắt đầu.'
+      );
+
+    } catch (err) {
+      showStatus(err.message || String(err), true);
+    }
+  }
+
+  function renderFields(config) {
+    const host = document.getElementById('fields');
+    host.innerHTML = '';
+
+    Object.keys(fieldElements).forEach(key => {
+      delete fieldElements[key];
+    });
+
+    config.fields.forEach(field => {
+      const group = document.createElement('div');
+      const label = document.createElement('label');
+
+      label.textContent =
+        field.name + (field.required ? ' *' : '');
+
+      group.appendChild(label);
+
+      let input;
+
+      if (field.type === 'vehicle' && field.options.length) {
+        input = document.createElement('select');
+
+        const blank = document.createElement('option');
+        blank.value = '';
+        blank.textContent = '— Chọn xe vận hành —';
+        input.appendChild(blank);
+
+        field.options.forEach(value => {
+          const option = document.createElement('option');
+          option.value = value;
+          option.textContent = value;
+          input.appendChild(option);
+        });
+
+      } else if (
+        field.type === 'text' &&
+        /noi dung|ghi chu|su co|de nghi|ket qua/i.test(field.name)
+      ) {
+        input = document.createElement('textarea');
+
+      } else {
+        input = document.createElement('input');
+
+        input.type = field.type === 'vehicle'
+          ? 'text'
+          : field.type;
+
+        if (field.type === 'vehicle') {
+          input.placeholder = 'Quét QR hoặc nhập mã xe';
+        }
+      }
+
+      input.id = 'field_' + field.index;
+      input.name = String(field.index);
+      input.required = !!field.required;
+      input.dataset.index = field.index;
+
+      if (field.type === 'date') {
+        input.value = config.today;
+      }
+
+      group.appendChild(input);
+      host.appendChild(group);
+
+      fieldElements[field.index] = input;
+    });
+
+    document.getElementById('entryForm').style.display = 'block';
+  }
+
+  function extractVehicleCode(decodedText) {
+    const text = String(decodedText).trim();
+
+    try {
+      const url = new URL(text);
+      const id = url.searchParams.get('id');
+
+      if (id) return id.trim();
+
+    } catch (e) {}
+
+    return text;
+  }
+
+  async function startScan() {
+    if (typeof Html5Qrcode === 'undefined') {
+      showStatus('Không tải được thư viện quét QR. Hãy kiểm tra Internet.', true);
+      return;
+    }
+
+    if (qrScanner) return;
+
+    scanBusy = false;
+
+    document.getElementById('scanBtn').disabled = true;
+    document.getElementById('stopBtn').style.display = 'block';
+    document.getElementById('reader').style.display = 'block';
+
+    qrScanner = new Html5Qrcode('reader');
+
+    showStatus('Đang mở camera. Hãy hướng camera vào mã QR xe nâng.');
+
+    try {
+      await qrScanner.start(
+        { facingMode: 'environment' },
+        {
+          fps: 10,
+          qrbox: { width: 250, height: 250 }
+        },
+
+        async decodedText => {
+          if (scanBusy) return;
+          scanBusy = true;
+
+          const code = extractVehicleCode(decodedText);
+
+          if (!code) {
+            showStatus('Không tìm thấy mã xe trong QR.', true);
+            scanBusy = false;
+            return;
+          }
+
+          await stopScan();
+
+          const vehicleField = appConfig.fields.find(
+            f => f.type === 'vehicle'
+          );
+
+          if (!vehicleField) {
+            showStatus('Không tìm thấy trường Xe vận hành.', true);
+            return;
+          }
+
+          const vehicleInput = fieldElements[vehicleField.index];
+
+          if (vehicleInput.tagName === 'SELECT') {
+            const exists = [...vehicleInput.options].some(
+              o => o.value.toLowerCase() === code.toLowerCase()
+            );
+
+            if (!exists) {
+              const option = document.createElement('option');
+              option.value = code;
+              option.textContent = code;
+              vehicleInput.appendChild(option);
+            }
+
+            vehicleInput.value = code;
+          } else {
+            vehicleInput.value = code;
+          }
+
+          const dateField = appConfig.fields.find(
+            f => f.type === 'date' &&
+            f.name.toLowerCase().includes('ngày')
+          );
+
+          const timeField = appConfig.fields.find(
+            f => f.type === 'time'
+          );
+
+          const now = new Date();
+
+          if (dateField) {
+            fieldElements[dateField.index].value = localDate(now);
+          }
+
+          if (timeField) {
+            fieldElements[timeField.index].value = localTime(now);
+          }
+
+          showStatus(
+            'Quét thành công! Mã xe: ' + code +
+            '. Đã tự điền xe, ngày làm việc và giờ bắt đầu.'
+          );
+
+          document.getElementById('entryForm')
+            .scrollIntoView({ behavior: 'smooth', block: 'start' });
+        },
+
+        () => {}
+      );
+
+    } catch (err) {
+      await stopScan();
+
+      showStatus(
+        'Không mở được camera. Hãy kiểm tra quyền camera, HTTPS và thử lại. ' + err,
+        true
+      );
+    }
+  }
+
+  function localDate(d) {
+    return d.getFullYear() + '-' +
+      String(d.getMonth() + 1).padStart(2, '0') + '-' +
+      String(d.getDate()).padStart(2, '0');
+  }
+
+  function localTime(d) {
+    return String(d.getHours()).padStart(2, '0') + ':' +
+      String(d.getMinutes()).padStart(2, '0');
+  }
+
+  async function stopScan() {
+    if (qrScanner) {
+      try {
+        await qrScanner.stop();
+      } catch (e) {}
+
+      try {
+        qrScanner.clear();
+      } catch (e) {}
+
+      qrScanner = null;
+    }
+
+    document.getElementById('reader').style.display = 'none';
+    document.getElementById('scanBtn').disabled = false;
+    document.getElementById('stopBtn').style.display = 'none';
+  }
+
+  async function sendForm(event) {
+    event.preventDefault();
+
+    if (!appConfig) return;
+
+    const data = {};
+
+    appConfig.fields.forEach(field => {
+      const el = fieldElements[field.index];
+      data[field.index] = el ? el.value : '';
+    });
+
+    const button = document.getElementById('submitBtn');
+
+    button.disabled = true;
+    button.textContent = 'Đang lưu...';
+
+    showStatus('Đang ghi dữ liệu vào Google Sheets...');
+
+    try {
+      const result = await callAPI('submit', {
+        data: JSON.stringify(data)
+      });
+
+      if (!result || !result.success) {
+        throw new Error(
+          result.message || 'Không lưu được dữ liệu.'
+        );
+      }
+
+      showStatus(result.message || 'Đã lưu thành công.');
+
+      document.getElementById('entryForm').reset();
+
+      appConfig.fields.forEach(field => {
+        if (field.type === 'date') {
+          fieldElements[field.index].value = appConfig.today;
+        }
+      });
+
+    } catch (err) {
+      showStatus(err.message || String(err), true);
+
+    } finally {
+      button.disabled = false;
+      button.textContent = 'Gửi nhật trình';
+    }
+  }
+
+  loadForm();
+</script>
+</body>
+</html>
